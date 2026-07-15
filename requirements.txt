@@ -1,0 +1,5 @@
+mss>=9.0.0
+Pillow>=10.0.0
+pyserial>=3.5
+PyTurboJPEG>=1.7.0
+numpy>=1.24.0

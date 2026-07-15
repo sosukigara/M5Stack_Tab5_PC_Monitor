@@ -1,100 +1,133 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 
-// Allocate a buffer in SRAM or PSRAM for the incoming JPEG image
-// 256KB is plenty for a compressed 1280x720 JPEG frame
 static const uint32_t BUFFER_SIZE = 512 * 1024;
-uint8_t* jpegBuffer = nullptr;
+static const uint32_t RX_BUFFER_SIZE = 256 * 1024;
+static const uint16_t SEQ_MASK = 0xFFFF;
+
+uint8_t* buffers[2];
+int activeBuffer = 0;
+
+volatile uint16_t lastSeq = 0;
+volatile bool firstFrame = true;
+volatile uint32_t frameCount = 0;
+volatile uint32_t dropCount = 0;
 
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
 
-  // Set rotation if needed (Default should be correct for landscape)
   M5.Display.setRotation(0);
   M5.Display.clear(TFT_BLACK);
 
-  // Use PSRAM if available, otherwise fallback to SRAM
+  // Double buffering: allocate two buffers
   if (psramInit()) {
-    jpegBuffer = (uint8_t*)ps_malloc(BUFFER_SIZE);
+    buffers[0] = (uint8_t*)ps_malloc(BUFFER_SIZE);
+    buffers[1] = (uint8_t*)ps_malloc(BUFFER_SIZE);
   }
-  if (!jpegBuffer) {
-    jpegBuffer = (uint8_t*)malloc(BUFFER_SIZE);
+  for (int i = 0; i < 2; i++) {
+    if (!buffers[i]) {
+      buffers[i] = (uint8_t*)malloc(BUFFER_SIZE);
+    }
   }
 
-  // HWCDC (USB-Serial-JTAG) initialization
-  // Force USB re-enumeration for reliable Windows host detection
   Serial.end();
   delay(100);
 
-  // MUST set RX buffer size BEFORE begin()
-  // Default is only 256 bytes - too small for large JPEG frames at high baud
-  Serial.setRxBufferSize(128 * 1024);
-
+  Serial.setRxBufferSize(RX_BUFFER_SIZE);
   Serial.begin(1500000);
-  Serial.setTimeout(2000); // 2s timeout for large frames
+  Serial.setTimeout(2000);
 
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_GREEN);
   M5.Display.setCursor(10, 10);
-  M5.Display.println("M5Stack Linux Monitor Ready");
+  M5.Display.println("M5Stack PC Monitor Ready");
   M5.Display.printf("Width: %d, Height: %d\n", M5.Display.width(), M5.Display.height());
   M5.Display.println("Waiting for host stream...");
 }
 
-void loop() {
-  // 1. Wait for sync header (0xAA, 0xBB, 0xCC, 0xDD)
+bool readHeader() {
   static const uint8_t SYNC_HEADER[] = {0xAA, 0xBB, 0xCC, 0xDD};
-  uint8_t headerIndex = 0;
-
-  while (headerIndex < 4) {
+  uint8_t hi = 0;
+  while (hi < 4) {
     if (Serial.available()) {
       uint8_t c = Serial.read();
-      if (c == SYNC_HEADER[headerIndex]) {
-        headerIndex++;
+      if (c == SYNC_HEADER[hi]) {
+        hi++;
       } else {
-        // Reset sync state if mismatch, check if it matches first byte of header
-        headerIndex = (c == SYNC_HEADER[0]) ? 1 : 0;
+        hi = (c == SYNC_HEADER[0]) ? 1 : 0;
       }
     }
   }
+  return true;
+}
 
-  // 2. Read 4-byte payload size (Big-Endian)
-  uint8_t sizeBytes[4];
-  if (Serial.readBytes(sizeBytes, 4) != 4) {
-    return; // Timeout or read failure
+bool readBytes(uint8_t* dst, size_t len) {
+  size_t read = 0;
+  while (read < len) {
+    size_t chunk = Serial.readBytes(dst + read, len - read);
+    if (chunk == 0) return false;
+    read += chunk;
   }
+  return true;
+}
 
+void loop() {
+  // 1. Read sync header
+  if (!readHeader()) return;
+
+  // 2. Read 2-byte sequence number
+  uint8_t seqBytes[2];
+  if (!readBytes(seqBytes, 2)) return;
+  uint16_t seq = ((uint16_t)seqBytes[0] << 8) | seqBytes[1];
+
+  // 3. Read 4-byte payload size
+  uint8_t sizeBytes[4];
+  if (!readBytes(sizeBytes, 4)) return;
   uint32_t payloadSize = ((uint32_t)sizeBytes[0] << 24) |
                          ((uint32_t)sizeBytes[1] << 16) |
                          ((uint32_t)sizeBytes[2] << 8)  |
                          (uint32_t)sizeBytes[3];
 
-  // Validate payload size
   if (payloadSize == 0 || payloadSize > BUFFER_SIZE) {
-    // Write NACK (0x15) to notify the host of an error
-    Serial.write(0x15);
     return;
   }
 
-  // 3. Read JPEG payload bytes
-  uint32_t bytesRead = 0;
-  while (bytesRead < payloadSize) {
-    size_t chunk = Serial.readBytes(jpegBuffer + bytesRead, payloadSize - bytesRead);
-    if (chunk == 0) {
-      // Timeout occurred
-      Serial.write(0x15); // NACK
+  // 4. Sequence number gap detection -> frame skip
+  if (!firstFrame) {
+    uint16_t expected = (lastSeq + 1) & SEQ_MASK;
+    if (seq != expected) {
+      dropCount++;
+      // Read and discard payload bytes
+      uint8_t discard[64];
+      uint32_t remaining = payloadSize;
+      while (remaining > 0) {
+        size_t chunk = Serial.readBytes(discard, min((uint32_t)64, remaining));
+        if (chunk == 0) return;
+        remaining -= chunk;
+      }
       return;
     }
+  }
+  firstFrame = false;
+
+  // 5. Read JPEG payload into current buffer
+  int bufIdx = activeBuffer;
+  uint32_t bytesRead = 0;
+  while (bytesRead < payloadSize) {
+    size_t chunk = Serial.readBytes(buffers[bufIdx] + bytesRead, payloadSize - bytesRead);
+    if (chunk == 0) return;
     bytesRead += chunk;
   }
 
-  // 4. Draw JPEG to screen
-  // ESP32-P4 and M5GFX will hardware/software decode JPEG very fast
+  // 6. Draw JPEG (while next frame can arrive into the other buffer)
+  int drawBuf = bufIdx;
+  activeBuffer = 1 - activeBuffer; // Switch buffer for next receive
+
   M5.Display.startWrite();
-  M5.Display.drawJpg(jpegBuffer, payloadSize, 0, 0);
+  M5.Display.drawJpg(buffers[drawBuf], payloadSize, 0, 0);
   M5.Display.endWrite();
 
-  // 5. Send ACK (0x06) to host to signal readiness for the next frame
-  Serial.write(0x06);
+  lastSeq = seq;
+  frameCount++;
 }
