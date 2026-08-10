@@ -9,3 +9,7 @@ __pycache__/
 *.log
 .omo/
 .drafts/
+# ESP-IDF generated files
+wifi_fw/build/
+wifi_fw/managed_components/
+wifi_fw/sdkconfig

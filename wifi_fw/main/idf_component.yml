@@ -1,0 +1,6 @@
+dependencies:
+  idf: '>=5.5'
+  espressif/esp_hosted:
+    version: "1.4.0"
+  espressif/esp_wifi_remote:
+    version: "0.8.5"

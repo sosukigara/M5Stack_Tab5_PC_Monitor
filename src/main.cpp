@@ -1,9 +1,13 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 
+// Protocol v2: [MAGIC 4B 0xAA 0xBB 0xCC 0xDD][VER 1B][SEQ 2B BE][SIZE 4B BE][CRC16 2B BE][PAYLOAD]
+// CRC16 = CRC-16/CCITT-FALSE over (SEQ + SIZE + PAYLOAD)
+
 static const uint32_t BUFFER_SIZE = 512 * 1024;
 static const uint32_t RX_BUFFER_SIZE = 256 * 1024;
 static const uint16_t SEQ_MASK = 0xFFFF;
+static const uint8_t PROTOCOL_VERSION = 0x02;
 
 uint8_t* buffers[2];
 int activeBuffer = 0;
@@ -13,14 +17,23 @@ volatile bool firstFrame = true;
 volatile uint32_t frameCount = 0;
 volatile uint32_t dropCount = 0;
 
+static uint16_t crc16_ccitt_false(uint16_t crc, const uint8_t* data, size_t len) {
+  while (len--) {
+    crc ^= (*data++) << 8;
+    for (int i = 0; i < 8; i++) {
+      crc = (crc & 0x8000) ? ((crc << 1) ^ 0x1021) : (crc << 1);
+    }
+  }
+  return crc;
+}
+
 void setup() {
   auto cfg = M5.config();
   M5.begin(cfg);
 
-  M5.Display.setRotation(0);
+  M5.Display.setRotation(1);
   M5.Display.clear(TFT_BLACK);
 
-  // Double buffering: allocate two buffers
   if (psramInit()) {
     buffers[0] = (uint8_t*)ps_malloc(BUFFER_SIZE);
     buffers[1] = (uint8_t*)ps_malloc(BUFFER_SIZE);
@@ -41,7 +54,7 @@ void setup() {
   M5.Display.setTextSize(2);
   M5.Display.setTextColor(TFT_GREEN);
   M5.Display.setCursor(10, 10);
-  M5.Display.println("M5Stack PC Monitor Ready");
+  M5.Display.println("M5Stack PC Monitor Ready v2");
   M5.Display.printf("Width: %d, Height: %d\n", M5.Display.width(), M5.Display.height());
   M5.Display.println("Waiting for host stream...");
 }
@@ -73,15 +86,16 @@ bool readBytes(uint8_t* dst, size_t len) {
 }
 
 void loop() {
-  // 1. Read sync header
   if (!readHeader()) return;
 
-  // 2. Read 2-byte sequence number
+  uint8_t verBytes[1];
+  if (!readBytes(verBytes, 1)) return;
+  if (verBytes[0] != PROTOCOL_VERSION) return;
+
   uint8_t seqBytes[2];
   if (!readBytes(seqBytes, 2)) return;
   uint16_t seq = ((uint16_t)seqBytes[0] << 8) | seqBytes[1];
 
-  // 3. Read 4-byte payload size
   uint8_t sizeBytes[4];
   if (!readBytes(sizeBytes, 4)) return;
   uint32_t payloadSize = ((uint32_t)sizeBytes[0] << 24) |
@@ -89,29 +103,14 @@ void loop() {
                          ((uint32_t)sizeBytes[2] << 8)  |
                          (uint32_t)sizeBytes[3];
 
+  uint8_t crcBytes[2];
+  if (!readBytes(crcBytes, 2)) return;
+  uint16_t recvCrc = ((uint16_t)crcBytes[0] << 8) | crcBytes[1];
+
   if (payloadSize == 0 || payloadSize > BUFFER_SIZE) {
     return;
   }
 
-  // 4. Sequence number gap detection -> frame skip
-  if (!firstFrame) {
-    uint16_t expected = (lastSeq + 1) & SEQ_MASK;
-    if (seq != expected) {
-      dropCount++;
-      // Read and discard payload bytes
-      uint8_t discard[64];
-      uint32_t remaining = payloadSize;
-      while (remaining > 0) {
-        size_t chunk = Serial.readBytes(discard, min((uint32_t)64, remaining));
-        if (chunk == 0) return;
-        remaining -= chunk;
-      }
-      return;
-    }
-  }
-  firstFrame = false;
-
-  // 5. Read JPEG payload into current buffer
   int bufIdx = activeBuffer;
   uint32_t bytesRead = 0;
   while (bytesRead < payloadSize) {
@@ -120,9 +119,31 @@ void loop() {
     bytesRead += chunk;
   }
 
-  // 6. Draw JPEG (while next frame can arrive into the other buffer)
+  uint8_t head[6];
+  head[0] = seqBytes[0];
+  head[1] = seqBytes[1];
+  head[2] = sizeBytes[0];
+  head[3] = sizeBytes[1];
+  head[4] = sizeBytes[2];
+  head[5] = sizeBytes[3];
+  uint16_t calcCrc = crc16_ccitt_false(0xFFFF, head, 6);
+  calcCrc = crc16_ccitt_false(calcCrc, buffers[bufIdx], payloadSize);
+
+  if (calcCrc != recvCrc) {
+    dropCount++;
+    return;
+  }
+
+  if (!firstFrame) {
+    uint16_t expected = (lastSeq + 1) & SEQ_MASK;
+    if (seq != expected) {
+      dropCount++;
+    }
+  }
+  firstFrame = false;
+
   int drawBuf = bufIdx;
-  activeBuffer = 1 - activeBuffer; // Switch buffer for next receive
+  activeBuffer = 1 - activeBuffer;
 
   M5.Display.startWrite();
   M5.Display.drawJpg(buffers[drawBuf], payloadSize, 0, 0);

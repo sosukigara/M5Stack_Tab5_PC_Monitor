@@ -1,0 +1,21 @@
+menu "PC Monitor Stream Config"
+
+    config AP_SSID
+        string "WiFi AP SSID"
+        default "Tab5-PCMonitor"
+        help
+            SSID of the soft-AP the Tab5 broadcasts.
+
+    config AP_PASS
+        string "WiFi AP password"
+        default ""
+        help
+            WPA2 passphrase for the AP (empty = open network).
+
+    config TCP_PORT
+        int "TCP server port"
+        default 5000
+        help
+            TCP port the Tab5 listens on for video frames.
+
+endmenu
