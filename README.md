@@ -7,163 +7,170 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.5-E7352C?style=for-the-badge&logo=espressif&logoColor=white)
 
-**PC の画面を M5Stack Tab5 にワイヤレス(または USB-C)ミラーリング！**
+**Mirror your PC screen to an M5Stack Tab5 wirelessly over WiFi (or via USB-C)!**
 
 </div>
 
 ---
 
-## 機能
+## Features
 
-- **WiFi ワイヤレスミラーリング(推奨)** — Tab5 が SoftAP になり、TCP push で映像を配信 (USB の 3〜5 倍の帯域)
-- **USB-C フォールバック** — USB CDC シリアルでも表示可能
-- **1280x720 フル解像度** — M5Stack Tab5 P4 のディスプレイを最大活用
-- **JPEG ハードウェアデコード** — ESP32-P4 内蔵 MJPEG デコーダ + PPA 90° 回転で軽量描画
-- **設定可能な FPS/品質** — `--fps` と `--quality` で画質とパフォーマンスを調整
-- **最新フレーム優先** — 処理が追いつかない場合、古いフレームは自動破棄
-- **CRC16 検証** — 破損フレームを検出して破棄
+- **Wireless WiFi Mirroring (Recommended)** — Tab5 acts as a SoftAP and receives frames over TCP push (3–5x higher bandwidth than USB CDC)
+- **USB-C Fallback** — Also works over USB CDC serial
+- **Full 1280×720 Resolution** — Uses the full M5Stack Tab5 P4 display
+- **Hardware JPEG Decode + PPA Rotation** — Uses the ESP32-P4 built-in MJPEG decoder and PPA 90° hardware rotation for low-latency rendering
+- **Fast Host & Device Pipeline** — C-speed `binascii.crc_hqx` on host, table-driven CRC16 on ESP32-P4, zero-copy `BGRX` PyTurboJPEG encoding, and adaptive frame-size capping so complex frames never drop the connection
+- **Latest-Frame-Wins** — Stale queued frames are discarded on both host and device to keep latency bounded
+- **CRC16 Integrity Check** — Detects and drops corrupted frames cleanly
+- **Tunable FPS & Quality** — Adjust `--fps`, `--quality`, `--subsampling`, and `--monitor` on the fly
 
-## ハードウェア要件
+## Hardware Requirements
 
-| コンポーネント | 説明 |
-|---------------|------|
-| M5Stack Tab5 P4 | ESP32-P4 + ESP32-C6 (WiFi) 搭載、1280x720 ディスプレイ |
-| USB-C ケーブル | 初回ファーム書き込み + 給電用 (データ通信対応) |
-| ホストPC | Python 3.10+ 環境 (Linux / macOS / Windows) |
+| Component | Description |
+|-----------|-------------|
+| M5Stack Tab5 P4 | ESP32-P4 + ESP32-C6 (WiFi), 1280×720 display |
+| USB-C Cable | Data-capable cable for initial flashing, power, or USB serial mode |
+| Host PC | Python 3.10+ (Linux / macOS / Windows) |
 
-## ファームウェアの書き込み
+## Flashing Firmware
 
-### WiFi ファームウェア (ESP-IDF)
+### WiFi Firmware (ESP-IDF, Recommended)
 
 ```bash
-# 1. ESP32-C6 コプロセッサ用ファーム(初回のみ)
+# 1. Flash ESP32-C6 WiFi co-processor firmware (first time only)
 cd wifi_fw/c6_fw
 ./flash.sh          # esptool.py --chip esp32c6 write_flash 0x0 ...
 
-# 2. ESP32-P4 アプリ本体
+# 2. Build and flash ESP32-P4 main application
 cd wifi_fw
 source <ESP-IDF>/export.sh
 idf.py -p /dev/ttyACM0 flash
 ```
 
-> **注意**: 配線は M5Stack 公式に準拠 (C6 リセット = GPIO15 / アクティブ-LOW)。
-> C6 ファームは M5Stack 公式バイナリ `ESP32C6-WiFi-SDIO-Interface-V1.4.1` を使用。
+> **Note**: Pinout follows the official M5Stack Tab5 schematic (C6 reset = GPIO15 / active-LOW).
+> The C6 binary is M5Stack's official `ESP32C6-WiFi-SDIO-Interface-V1.4.1`.
 
-### USB シリアル ファームウェア (Arduino)
+### USB Serial Firmware (PlatformIO / Arduino)
 
 ```bash
 pio run --target upload
 ```
 
-## ホストセットアップ
+## Host Setup
 
 ```bash
-# 自動セットアップ＆実行
+# Automatic setup & launch
 ./run.sh
 
-# または手動:
+# Or manual setup:
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## 実行
+> For maximum encoding speed, install `libturbojpeg` (`sudo apt install libturbojpeg0` on Ubuntu/Debian or `brew install jpeg-turbo` on macOS). `./run.sh` installs it automatically.
+
+## Usage
 
 ```bash
-# WiFi (デフォルト): Tab5 の SoftAP に接続後、TCP で映像を push
+# WiFi (default): connect your PC to the Tab5 SoftAP, then stream over TCP
 ./run.sh
-./run.sh --quality 85 --fps 30
+./run.sh --quality 80 --fps 30
+./run.sh --quality 75 --subsampling 420 --fps 30   # Higher FPS over WiFi
 
-# USB シリアル
+# Select a specific monitor (0 = all monitors, 1 = primary, 2 = secondary, ...)
+./run.sh --monitor 2
+
+# USB Serial fallback
 ./run.sh --port /dev/ttyACM0
 ```
 
-> Tab5 の SoftAP: SSID `Tab5-PCMonitor` (パスワードなし、`wifi_fw/main/Kconfig.projbuild` で変更可)。
-> PC をこの AP に接続すると `192.168.4.1:5000` に自動で TCP 接続します。
+> Tab5 SoftAP defaults to SSID `Tab5-PCMonitor` (open network; configurable in `wifi_fw/main/Kconfig.projbuild`).
+> Once your PC joins this AP, the host automatically connects to `192.168.4.1:5000`.
 
-## オプション
+## Options
 
-| 引数 | 省略形 | デフォルト | 説明 |
-|------|--------|-----------|------|
-| `--transport` | `-t` | `tcp` | 転送方式: `tcp` (WiFi) / `serial` (USB) |
-| `--ip` | | `192.168.4.1` | Tab5 SoftAP の IP |
-| `--port` | `-p` | 自動検出 | シリアルポート (指定で serial 強制) |
-| `--quality` | `-q` | `80` | JPEG品質 (1-100) |
-| `--fps` | `-f` | `30` | 目標FPS |
-| `--baud` | `-b` | `1500000` | シリアル ボーレート |
-| `--subsampling` | | `444` | JPEG クロマサブサンプリング (444/422/420) |
-| `--width` / `--height` | | `1280x720` | キャプチャ解像度 |
+| Flag | Short | Default | Description |
+|------|-------|---------|-------------|
+| `--transport` | `-t` | `tcp` | Transport mode: `tcp` (WiFi) or `serial` (USB CDC) |
+| `--ip` | | `192.168.4.1` | Tab5 SoftAP IP address |
+| `--port` | `-p` | auto-detect | Serial port (e.g. `/dev/ttyACM0`; forces `serial`) |
+| `--quality` | `-q` | `80` | JPEG quality (1–100) |
+| `--fps` | `-f` | `30` | Target max FPS (`0` = uncapped) |
+| `--baud` | `-b` | `1500000` | Serial baud rate |
+| `--subsampling` | | `444` | JPEG chroma subsampling (`444` sharp text / `422` / `420` highest FPS) |
+| `--width` / `--height` | | `1280` / `720` | Output capture resolution |
+| `--monitor` | `-m` | `1` | Monitor index to capture (`0` = all, `1` = primary) |
+| `--max-frame-kb` | | `240` (TCP) / `480` (Serial) | Max JPEG size in KB before stepping down quality (`0` = disable) |
+| `--stats-interval` | | `5.0` | Print live FPS/bandwidth stats every N seconds (`0` = disable) |
 
-## アーキテクチャ
+## Architecture
 
 ```
-┌─────────────────┐     WiFi (SoftAP)      ┌──────────────────────────┐
-│  ホストPC        │  ──────────────────▶  │  M5Stack Tab5 P4         │
-│  (Python)       │  TCP 192.168.4.1:5000  │  (ESP32-P4)              │
-│                 │                        │                          │
-│  1. 画面キャプチャ│                        │  1. TCP受信 (C6経由)     │
-│  2. 1280x720変換 │                        │  2. CRC16検証            │
-│  3. JPEG圧縮     │                        │  3. HW MJPEGデコード     │
-│  4. TCP push     │                        │  4. PPA 90°回転          │
-└─────────────────┘                        │  5. LCD描画 (720x1280)   │
-                                           └──────────────────────────┘
+┌──────────────────────┐     WiFi (SoftAP)      ┌──────────────────────────────┐
+│  Host PC (Python)    │  ──────────────────▶   │  M5Stack Tab5 P4 (ESP32-P4)  │
+│                      │  TCP 192.168.4.1:5000  │                              │
+│  1. Screen capture   │                        │  1. TCP receive (via C6 SDIO)│
+│  2. Resize 1280x720  │                        │  2. Table-driven CRC16 check │
+│  3. TurboJPEG encode │                        │  3. Latest-frame-wins queue  │
+│  4. C-speed CRC16    │                        │  4. HW MJPEG decode (RGB565) │
+│  5. TCP push         │                        │  5. PPA 90° rotate -> LCD    │
+└──────────────────────┘                        └──────────────────────────────┘
 ```
 
-### 通信プロトコル (v2)
+### Wire Protocol (v2)
 
 ```
 [MAGIC:4B][VER:1B][SEQ:2B][SIZE:4B][CRC16:2B][JPEG_DATA]
 
-MAGIC: 0xAA 0xBB 0xCC 0xDD（同期）
+MAGIC: 0xAA 0xBB 0xCC 0xDD (sync bytes)
 VER:   0x02
-SEQ:   uint16 シーケンス番号（big-endian）
-SIZE:  uint32 ペイロードサイズ（big-endian）
-CRC16: CRC-16/CCITT-FALSE（VER+SEQ+SIZE+PAYLOAD に対して計算）
-JPEG:  JPEG圧縮画面データ
+SEQ:   uint16 sequence number (big-endian)
+SIZE:  uint32 payload size in bytes (big-endian)
+CRC16: CRC-16/CCITT-FALSE over (VER + SEQ + SIZE + PAYLOAD)
+JPEG:  JPEG-compressed frame payload
 ```
 
-## プロジェクト構成
+## Project Structure
 
 ```
 M5Stack_Tab5_PC_Monitor/
-├── host_monitor.py       # PC側ホストアプリ (TCP/serial両対応)
-├── run.sh                # セットアップ＆実行
-├── requirements.txt      # Python依存関係
-├── benchmark_test.py     # スループットベンチマーク (v2プロトコル)
-├── platformio.ini        # Arduinoファーム設定
+├── host_monitor.py       # Host streaming app (TCP & USB serial)
+├── run.sh                # Automatic venv setup and launcher
+├── requirements.txt      # Python dependencies
+├── benchmark_test.py     # Throughput benchmark (protocol v2)
+├── platformio.ini        # PlatformIO config for USB serial firmware
 ├── src/
-│   └── main.cpp          # USBシリアル用ファームウェア (Arduino)
-├── wifi_fw/              # WiFi用ファームウェア (ESP-IDF)
-│   ├── main/             # main.c / board_m5stack_tab5.c (音声除去版)
-│   ├── c6_fw/            # C6コプロセッサ用ファーム + flash.sh
-│   └── build/            # ビルド成果物 (tab5_pc_monitor_wifi.bin)
-└── .omo/
-    └── plans/            # 開発計画
+│   └── main.cpp          # USB serial firmware (Arduino / M5Unified)
+└── wifi_fw/              # WiFi firmware (ESP-IDF v5.5)
+    ├── main/             # main.c, board_m5stack_tab5.c, Kconfig.projbuild
+    ├── c6_fw/            # ESP32-C6 co-processor binary + flash.sh
+    └── sdkconfig.defaults
 ```
 
-## 技術スタック
+## Tech Stack
 
-| レイヤー | 技術 |
-|----------|------|
-| ホスト言語 | Python 3.10+ |
-| 画面キャプチャ | [mss](https://github.com/BoboTiG/python-mss) |
-| 画像圧縮 | Pillow / PyTurboJPEG |
-| 通信 (WiFi) | TCP + esp_hosted (ESP32-C6 SDIO) |
-| 通信 (USB) | pyserial (USB-CDC) |
-| WiFiファーム | C / ESP-IDF v5.5 + esp_hosted 1.4.0 + esp_wifi_remote 0.8.5 |
-| USBファーム | C++ / Arduino + M5Unified |
-| M5Stack HW | ESP32-P4, ESP32-C6, 1280x720 LCD |
+| Layer | Technology |
+|-------|------------|
+| Host Language | Python 3.10+ |
+| Screen Capture | [mss](https://github.com/BoboTiG/python-mss) |
+| JPEG Encoding | PyTurboJPEG / Pillow |
+| WiFi Transport | TCP + `esp_hosted` (ESP32-C6 over 4-bit 40 MHz SDIO) |
+| USB Transport | pyserial (USB-CDC) |
+| WiFi Firmware | C / ESP-IDF v5.5 + `esp_hosted` 1.4.0 + `esp_wifi_remote` 0.8.5 |
+| USB Firmware | C++ / Arduino + M5Unified |
+| Hardware | M5Stack Tab5 (ESP32-P4, ESP32-C6, 1280×720 MIPI-DSI LCD) |
 
-## ベンチマーク
+## Benchmark
 
 ```bash
 # WiFi (TCP)
 python benchmark_test.py --transport tcp --duration 10
 
-# USB シリアル
+# USB Serial
 python benchmark_test.py --transport serial --port /dev/ttyACM0
 ```
 
-## ライセンス
+## License
 
-MIT License - [LICENSE](LICENSE)
+MIT License — see [LICENSE](LICENSE).
